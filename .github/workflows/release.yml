@@ -1,0 +1,253 @@
+name: Release
+
+# Cut a release by pushing a tag that matches the app's version:
+#   git tag v3.1.0 && git push origin v3.1.0
+#
+# Two jobs build the packages, a third publishes them together:
+#   windows   Stateatify-Setup.exe                 (the stable name the README links to)
+#             Stateatify_<version>_x64-setup.exe   (the same file, versioned)
+#   linux     Stateatify_<version>_amd64.AppImage  (and Stateatify.AppImage, the same file)
+#             Stateatify_<version>_amd64.deb
+#             Stateatify-<version>-1.x86_64.rpm
+#   publish   SHA256SUMS.txt for all of them, and the GitHub Release, with the
+#             README's "What's New in v<version>" section as its body.
+# The app's updater looks for the versioned installer (Windows) or AppImage
+# (Linux) by exactly these names, and for its line in SHA256SUMS.txt.
+#
+# It fails, before building anything slow, if the notes section is missing,
+# empty, unfinished or has relative links, or if the tag and the version in
+# the repository disagree. Nothing is published unless both builds succeed.
+#
+# Run by hand from the Actions tab, it does everything except publish: the
+# packages and notes are left as workflow artifacts, for checking that a
+# change still packages before committing to a tag.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the release and upload its assets
+
+# Never cancel a release halfway; a re-run of the same tag queues behind it.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    # A cold cache means compiling every dependency twice over with fat LTO
+    # (the tests, then the app), and the installer on top.
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The same key as tests.yml, so a tag build starts from what a Tests run saved.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: stateatify-windows-release
+
+      # The pushed tag, or (manual runs) the version the repository says it is.
+      - name: Work out the tag
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
+          }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release tag: $tag"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check that the versions agree
+        run: node scripts/check-version-sync.mjs --strict
+
+      - name: Check that the tag matches the version
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:TAG -ne "v$ver") {
+            throw "Tag $($env:TAG) does not match the app version v$ver. Bump the version, or move the tag."
+          }
+
+      # The release body. Fails loudly: no section, an empty one, a leftover
+      # {{PLACEHOLDER}} or a relative link all stop the release here.
+      - name: Take the release notes from the README
+        run: node scripts/extract_release_notes.mjs "$env:TAG" --out release-notes.md
+
+      # A broken installer is found by users downloading it, so gate the
+      # build on the same checks the Tests workflow runs.
+      - name: Build the frontend
+        run: npm run build
+
+      - name: Frontend and release-script tests
+        run: node --test
+
+      - name: Backend tests
+        working-directory: src-tauri
+        run: cargo test --release
+
+      # bundle.targets in tauri.conf.json is just "nsis". Tauri names the
+      # installer <productName>_<version>_<arch>-setup.exe.
+      - name: Build the installer
+        run: npx tauri build
+
+      - name: Name the assets and write the checksums
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $dir = 'src-tauri/target/release/bundle/nsis'
+          $built = @(Get-ChildItem -Path $dir -Filter '*-setup.exe')
+          if ($built.Count -ne 1) {
+            throw "Expected exactly one installer in $dir, found $($built.Count): $($built.Name -join ', ')"
+          }
+          $versioned = "Stateatify_${ver}_x64-setup.exe"
+          if ($built[0].Name -ne $versioned) {
+            throw "The bundler produced $($built[0].Name), expected $versioned"
+          }
+          if ($built[0].Length -lt 1MB) { throw "The installer is only $($built[0].Length) bytes" }
+
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item $built[0].FullName "release-assets/$versioned"
+          Copy-Item $built[0].FullName 'release-assets/Stateatify-Setup.exe'
+
+          # "<hash>  <name>" per line with LF endings, so `sha256sum -c` accepts it too.
+          $lines = foreach ($name in 'Stateatify-Setup.exe', $versioned) {
+            $hash = (Get-FileHash "release-assets/$name" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $name"
+          }
+          [IO.File]::WriteAllText("$PWD/release-assets/SHA256SUMS.txt", ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          Get-Content release-assets/SHA256SUMS.txt
+
+      - name: Keep the assets with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stateatify-windows
+          path: |
+            release-assets/*
+            release-notes.md
+          if-no-files-found: error
+
+  linux:
+    # The oldest Ubuntu the runners offer: an AppImage runs on any system
+    # whose glibc is at least as new as the one it was built against.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # WebKitGTK and GTK for the window, the tray library, layer-shell for the
+      # mini player and overlay on Wayland, and what the bundlers need.
+      - name: Install the system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libgtk-layer-shell-dev libssl-dev patchelf rpm file
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The same key as tests.yml's Linux job.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: stateatify-linux-release
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check that the versions agree
+        run: node scripts/check-version-sync.mjs --strict
+
+      - name: Build the frontend
+        run: npm run build
+
+      - name: Frontend and release-script tests
+        run: node --test
+
+      - name: Backend tests
+        working-directory: src-tauri
+        run: cargo test --release
+
+      # bundle.targets in tauri.linux.conf.json: deb, rpm and AppImage.
+      - name: Build the packages
+        run: npx tauri build
+
+      - name: Name the assets and write the checksums
+        run: |
+          set -euo pipefail
+          ver=$(jq -r .version package.json)
+          bundle=src-tauri/target/release/bundle
+          mkdir -p release-assets
+          for built in "appimage/Stateatify_${ver}_amd64.AppImage" "deb/Stateatify_${ver}_amd64.deb" "rpm/Stateatify-${ver}-1.x86_64.rpm"; do
+            if [ ! -s "$bundle/$built" ]; then
+              echo "The bundler did not produce $built. It made:"; find "$bundle" -maxdepth 2 -type f
+              exit 1
+            fi
+            cp "$bundle/$built" release-assets/
+          done
+          # The stable name the README links to (releases/latest/download/Stateatify.AppImage).
+          cp "release-assets/Stateatify_${ver}_amd64.AppImage" release-assets/Stateatify.AppImage
+          chmod +x release-assets/*.AppImage
+          (cd release-assets && sha256sum Stateatify.AppImage "Stateatify_${ver}_amd64.AppImage" "Stateatify_${ver}_amd64.deb" "Stateatify-${ver}-1.x86_64.rpm" > SHA256SUMS-linux.txt)
+          cat release-assets/SHA256SUMS-linux.txt
+
+      - name: Keep the assets with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stateatify-linux
+          path: release-assets/*
+          if-no-files-found: error
+
+  # Only for a pushed tag, and only when both builds made their packages. If a
+  # release for the tag already exists (a re-run) it is updated rather than
+  # duplicated.
+  publish:
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      # One checksum list for every package: the updater on either system
+      # reads its own line from it.
+      - name: Gather the assets
+        run: |
+          set -euo pipefail
+          mkdir release-assets
+          find artifacts -type f \( -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) -exec cp {} release-assets/ \;
+          cat "$(find artifacts -name SHA256SUMS.txt)" "$(find artifacts -name SHA256SUMS-linux.txt)" > release-assets/SHA256SUMS.txt
+          cp "$(find artifacts -name release-notes.md)" release-notes.md
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -l release-assets
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Stateatify ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
